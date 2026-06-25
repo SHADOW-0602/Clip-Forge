@@ -115,6 +115,12 @@ class MediaDownloader:
         self.cookies_file = cookies_file
         self.browser = browser
 
+        # Dynamically add Deno bin path if installed but not on system PATH
+        import os
+        deno_bin = Path.home() / ".deno" / "bin"
+        if deno_bin.exists() and str(deno_bin) not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = f"{deno_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
     @staticmethod
     def _yt_dlp() -> Any:
         try:
@@ -310,10 +316,10 @@ class MediaDownloader:
                 "FFmpeg is required to merge 4K video and audio. Install FFmpeg "
                 "and make sure it is available on PATH."
             )
-        if any(term in lower for term in ("login", "cookies", "sign in", "private")):
+        if any(term in lower for term in ("login", "cookies", "sign in", "private", "forbidden", "403")):
             return DownloaderError(
-                "This media needs an authenticated session. Choose your browser "
-                "or upload a cookies.txt exported from an account that can view it."
+                "This media needs an authenticated session or was blocked (HTTP 403 Forbidden). "
+                "Try choosing your browser or uploading a cookies.txt exported from an account that can view it."
             )
         if any(term in lower for term in ("drm", "encrypted")):
             return DownloaderError("DRM-protected media is not supported.")
