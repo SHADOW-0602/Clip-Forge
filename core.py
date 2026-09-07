@@ -317,9 +317,15 @@ class MediaDownloader:
                 "and make sure it is available on PATH."
             )
         if any(term in lower for term in ("login", "cookies", "sign in", "private", "forbidden", "403")):
+            # Provide clearer guidance when Chrome cookie extraction fails.
+            if "chrome cookie database" in lower:
+                return DownloaderError(
+                    "Failed to copy Chrome cookie database. "
+                    "Try selecting Edge in the 'Use browser session' option or upload a cookies.txt file."
+                )
             return DownloaderError(
                 "This media needs an authenticated session or was blocked (HTTP 403 Forbidden). "
-                "Try choosing your browser or uploading a cookies.txt exported from an account that can view it."
+                "Try choosing your browser (Chrome or Edge) or uploading a cookies.txt exported from an account that can view it."
             )
         if any(term in lower for term in ("drm", "encrypted")):
             return DownloaderError("DRM-protected media is not supported.")

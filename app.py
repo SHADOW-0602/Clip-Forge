@@ -160,11 +160,13 @@ with auth_col:
         "Session",
         ["Public media", "Use browser session", "Upload cookies.txt"],
         help="Use your own authenticated session for media your account can view.",
+        index=1,
     )
     browser = None
     uploaded_cookies = None
     if access_mode == "Use browser session":
-        browser_label = st.selectbox("Browser", list(SUPPORTED_BROWSERS))
+        # Allow user to choose between Chrome and Edge for cookie extraction.
+        browser_label = st.selectbox("Browser for cookies", ["Chrome", "Edge"], index=0)
         browser = SUPPORTED_BROWSERS[browser_label]
     elif access_mode == "Upload cookies.txt":
         uploaded_cookies = st.file_uploader(
