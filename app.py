@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import html
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 import streamlit as st
@@ -15,7 +13,6 @@ from core import (  # noqa: E402
     OUTPUT_AUDIO_ONLY,
     OUTPUT_COMBINED,
     OUTPUT_VIDEO_ONLY,
-    SUPPORTED_BROWSERS,
     SUPPORTED_QUALITIES,
     DownloaderError,
     MediaDownloader,
@@ -81,13 +78,7 @@ st.markdown(
 )
 
 
-def save_cookie_upload(uploaded_file) -> Path | None:
-    if uploaded_file is None:
-        return None
-    cookie_dir = Path(tempfile.mkdtemp(prefix="clipforge-cookies-"))
-    cookie_path = cookie_dir / "cookies.txt"
-    cookie_path.write_bytes(uploaded_file.getvalue())
-    return cookie_path
+
 
 
 def progress_callback(status: dict) -> None:
@@ -127,53 +118,30 @@ url = st.text_input(
     label_visibility="collapsed",
 )
 
-settings_col, auth_col = st.columns([1.05, 0.95], gap="large")
-with settings_col:
-    st.markdown("#### Output")
-    output_type = st.segmented_control(
-        "Format",
-        ["Video + Audio", "Video only", "Audio only"],
-        default="Video + Audio",
-        label_visibility="collapsed",
-    )
-    output_modes = {
-        "Video + Audio": OUTPUT_COMBINED,
-        "Video only": OUTPUT_VIDEO_ONLY,
-        "Audio only": OUTPUT_AUDIO_ONLY,
-    }
-    output_mode = output_modes[output_type]
-    quality = st.selectbox(
-        "Video quality",
-        list(SUPPORTED_QUALITIES),
-        disabled=output_mode == OUTPUT_AUDIO_ONLY,
-    )
-    if output_mode == OUTPUT_COMBINED:
-        st.caption("Video and audio are merged automatically into one MP4 file.")
-    elif output_mode == OUTPUT_VIDEO_ONLY:
-        st.caption("Creates a silent MP4 containing the video track only.")
-    else:
-        st.caption("Extracts the audio track as a 192 kbps MP3.")
-
-with auth_col:
-    st.markdown("#### Access")
-    access_mode = st.selectbox(
-        "Session",
-        ["Public media", "Use browser session", "Upload cookies.txt"],
-        help="Use your own authenticated session for media your account can view.",
-        index=1,
-    )
-    browser = None
-    uploaded_cookies = None
-    if access_mode == "Use browser session":
-        # Allow user to choose between Chrome and Edge for cookie extraction.
-        browser_label = st.selectbox("Browser for cookies", ["Chrome", "Edge"], index=0)
-        browser = SUPPORTED_BROWSERS[browser_label]
-    elif access_mode == "Upload cookies.txt":
-        uploaded_cookies = st.file_uploader(
-            "Netscape-format cookies.txt",
-            type=["txt"],
-            help="The file is used only for this request and is not committed.",
-        )
+st.markdown("#### Output")
+output_type = st.segmented_control(
+    "Format",
+    ["Video + Audio", "Video only", "Audio only"],
+    default="Video + Audio",
+    label_visibility="collapsed",
+)
+output_modes = {
+    "Video + Audio": OUTPUT_COMBINED,
+    "Video only": OUTPUT_VIDEO_ONLY,
+    "Audio only": OUTPUT_AUDIO_ONLY,
+}
+output_mode = output_modes[output_type]
+quality = st.selectbox(
+    "Video quality",
+    list(SUPPORTED_QUALITIES),
+    disabled=output_mode == OUTPUT_AUDIO_ONLY,
+)
+if output_mode == OUTPUT_COMBINED:
+    st.caption("Video and audio are merged automatically into one MP4 file.")
+elif output_mode == OUTPUT_VIDEO_ONLY:
+    st.caption("Creates a silent MP4 containing the video track only.")
+else:
+    st.caption("Extracts the audio track as a 192 kbps MP3.")
 
 inspect_col, download_col = st.columns(2)
 inspect_clicked = inspect_col.button(
@@ -186,11 +154,9 @@ download_clicked = download_col.button(
     disabled=not url,
 )
 
-cookie_path = None
 try:
     if inspect_clicked or download_clicked:
-        cookie_path = save_cookie_upload(uploaded_cookies)
-        downloader = MediaDownloader(cookies_file=cookie_path, browser=browser)
+        downloader = MediaDownloader()
         with st.spinner("Reading media details…"):
             info = downloader.inspect(url)
         st.session_state.media_info = info
@@ -224,7 +190,7 @@ try:
             st.warning("Live streams are not downloaded until they have ended.")
         else:
             st.session_state.progress_bar = st.progress(0, text="Starting download…")
-            downloader = MediaDownloader(cookies_file=cookie_path, browser=browser)
+            downloader = MediaDownloader()
             output_path = downloader.download(
                 url,
                 quality=quality,
@@ -249,9 +215,6 @@ except DownloaderError as exc:
     st.error(str(exc))
 except Exception as exc:
     st.error(f"Something unexpected happened: {exc}")
-finally:
-    if cookie_path:
-        shutil.rmtree(cookie_path.parent, ignore_errors=True)
 
 st.write("")
 st.caption(
