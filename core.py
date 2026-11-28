@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import io
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import zipfile
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -32,6 +37,30 @@ OUTPUT_VIDEO_ONLY = "video_only"
 OUTPUT_AUDIO_ONLY = "audio_only"
 OUTPUT_MODES = {OUTPUT_COMBINED, OUTPUT_VIDEO_ONLY, OUTPUT_AUDIO_ONLY}
 
+# UI-only mode: download the audio track, then split it into six stems.
+OUTPUT_STEMS = "stems"
+
+STEM_MODEL = "htdemucs_6s"
+STEM_ORDER = ("vocals", "drums", "bass", "guitar", "piano", "other")
+UPLOAD_AUDIO_SUFFIXES = (
+    ".mp3",
+    ".wav",
+    ".flac",
+    ".m4a",
+    ".ogg",
+    ".opus",
+    ".aac",
+    ".wma",
+)
+STEM_LABELS = {
+    "vocals": "Vocals",
+    "drums": "Drums",
+    "bass": "Bass",
+    "guitar": "Guitar",
+    "piano": "Piano",
+    "other": "Other",
+}
+
 
 class DownloaderError(RuntimeError):
     """A user-facing media downloader error."""
@@ -47,6 +76,13 @@ class MediaInfo:
     extractor: str
     max_height: int | None
     is_live: bool
+
+
+@dataclass(frozen=True)
+class StemSet:
+    track_name: str
+    stems: dict[str, Path]
+    directory: Path
 
 
 def validate_url(value: str) -> str:
@@ -103,6 +139,226 @@ def human_bytes(value: float | int | None) -> str:
             return f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} TB"
+
+
+def discover_stems(directory: Path) -> dict[str, Path]:
+    """Map Demucs output files in ``directory`` onto the six stem names."""
+    found: dict[str, Path] = {}
+    for path in sorted(Path(directory).rglob("*.mp3")):
+        if path.stem.lower() in STEM_ORDER and path.stem.lower() not in found:
+            found[path.stem.lower()] = path
+    missing = [stem for stem in STEM_ORDER if stem not in found]
+    if missing:
+        raise DownloaderError(
+            "Stem separation finished without these stems: "
+            f"{', '.join(missing)}."
+        )
+    return {stem: found[stem] for stem in STEM_ORDER}
+
+
+def stems_zip_bytes(stems: dict[str, Path], *, prefix: str = "") -> bytes:
+    """Build an in-memory ZIP of the stem files, ordered by ``STEM_ORDER``."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        for stem in STEM_ORDER:
+            path = stems.get(stem)
+            if path is None:
+                continue
+            archive.write(path, f"{prefix}{path.stem}{path.suffix}")
+    return buffer.getvalue()
+
+
+def cleanup_dir(path: Path | None) -> None:
+    """Best-effort removal of a temporary job directory."""
+    if path is None:
+        return
+    shutil.rmtree(Path(path), ignore_errors=True)
+
+
+def save_uploaded_audio(data: bytes, filename: str) -> Path:
+    """Write an uploaded audio file to a temporary job directory."""
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in UPLOAD_AUDIO_SUFFIXES:
+        raise DownloaderError(
+            "Upload an audio file: MP3, WAV, FLAC, M4A, OGG, OPUS, AAC or WMA."
+        )
+    if not data:
+        raise DownloaderError("The uploaded audio file is empty.")
+    job_dir = Path(tempfile.mkdtemp(prefix="clipforge-upload-"))
+    name = safe_filename(Path(filename).stem, fallback="upload")
+    path = job_dir / f"{name}{suffix}"
+    path.write_bytes(data)
+    return path
+
+
+def _ffmpeg_command_dir(job_dir: Path) -> Path | None:
+    """Return a directory with an ``ffmpeg`` command, if the system lacks one."""
+    if shutil.which("ffmpeg"):
+        return None
+    try:
+        import imageio_ffmpeg
+
+        binary = Path(imageio_ffmpeg.get_ffmpeg_exe())
+    except (ImportError, RuntimeError):
+        return None
+    if not binary.is_file():
+        return None
+    shim_dir = Path(job_dir) / "ffmpeg-bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim = shim_dir / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if not shim.exists():
+        shutil.copy2(binary, shim)
+    return shim_dir
+
+
+DEMUCS_MISSING_MESSAGE = (
+    "Demucs is not installed. Run: pip install -r requirements.txt"
+)
+
+
+def _interpreter_has_demucs(executable: str) -> bool:
+    probe = (
+        "import importlib.util, sys; "
+        "sys.exit(0 if importlib.util.find_spec('demucs') else 1)"
+    )
+    try:
+        result = subprocess.run(
+            [executable, "-c", probe],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _venv_python_relative_path() -> Path:
+    return Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
+
+
+def _demucs_environment(job_dir: Path) -> dict[str, str]:
+    """Build the subprocess environment used to run Demucs.
+
+    On Windows a piped stdout/stderr falls back to the ANSI code page (cp1252),
+    which raises ``UnicodeEncodeError`` for characters that are common in media
+    titles (curly quotes, emoji, CJK). Force UTF-8 for the child's streams.
+    """
+    environment = os.environ.copy()
+    environment["PYTHONIOENCODING"] = "utf-8"
+    environment["PYTHONUTF8"] = "1"
+    environment["PYTHONUNBUFFERED"] = "1"
+    shim_dir = _ffmpeg_command_dir(job_dir)
+    if shim_dir:
+        environment["PATH"] = f"{shim_dir}{os.pathsep}{environment.get('PATH', '')}"
+    return environment
+
+
+def demucs_python() -> str:
+    """Return an interpreter that has Demucs importable.
+
+    Streamlit can re-launch its server under a base interpreter that lacks the
+    project venv, so fall back to the venv's own interpreter before giving up.
+    """
+    candidates = [sys.executable]
+    venv_root = os.environ.get("VIRTUAL_ENV")
+    if venv_root:
+        candidates.append(str(Path(venv_root) / _venv_python_relative_path()))
+    candidates.append(str(Path(__file__).resolve().parent / ".venv" / _venv_python_relative_path()))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if Path(candidate).is_file() and _interpreter_has_demucs(candidate):
+            return candidate
+    raise DownloaderError(DEMUCS_MISSING_MESSAGE)
+
+
+def separate_stems(
+    source: Path,
+    *,
+    progress: Callable[[str], None] | None = None,
+) -> StemSet:
+    """Split a local audio file into six stems with Demucs (``htdemucs_6s``)."""
+    source = Path(source)
+    if not source.is_file():
+        raise DownloaderError("The audio file to separate was not found.")
+
+    python = demucs_python()
+
+    job_dir = Path(tempfile.mkdtemp(prefix="clipforge-stems-"))
+    environment = _demucs_environment(job_dir)
+
+    command = [
+        python,
+        "-m",
+        "demucs.separate",
+        "--mp3",
+        "--mp3-bitrate",
+        "320",
+        "-n",
+        STEM_MODEL,
+        "-o",
+        str(job_dir),
+        str(source),
+    ]
+    tail: deque[str] = deque(maxlen=40)
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+            cwd=str(job_dir),
+        )
+        assert process.stdout is not None
+        for line in iter(process.stdout.readline, ""):
+            line = line.strip()
+            if not line:
+                continue
+            tail.append(line)
+            if progress:
+                progress(line)
+        process.stdout.close()
+        returncode = process.wait()
+    except OSError as exc:
+        cleanup_dir(job_dir)
+        raise DownloaderError(
+            f"Demucs could not be started: {exc}"
+        ) from exc
+
+    output = " ".join(tail).lower()
+    if returncode != 0 or "no module named" in output:
+        cleanup_dir(job_dir)
+        if "no module named" in output:
+            raise DownloaderError(DEMUCS_MISSING_MESSAGE)
+        if "unicodeencodeerror" in output or "unicodeencode" in output:
+            raise DownloaderError(
+                "Stem separation failed while Demucs printed progress for a "
+                "track name with unsupported characters. Details: "
+                + " ".join(tail)[-350:]
+            )
+        raise DownloaderError(
+            "Stem separation failed. Details: " + " ".join(tail)[-350:]
+        )
+
+    try:
+        stems = discover_stems(job_dir)
+    except DownloaderError:
+        cleanup_dir(job_dir)
+        raise
+    return StemSet(
+        track_name=next(iter(stems.values())).parent.name,
+        stems=stems,
+        directory=job_dir,
+    )
 
 
 class MediaDownloader:
@@ -270,6 +526,69 @@ class MediaDownloader:
                 return output_path
         except Exception as exc:
             shutil.rmtree(job_dir, ignore_errors=True)
+            raise self._friendly_error(exc) from exc
+
+    def download_audio_for_separation(
+        self,
+        url: str,
+        *,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> Path:
+        """Download the best audio stream as 44.1 kHz stereo WAV for separation."""
+        yt_dlp = self._yt_dlp()
+        validated_url = validate_url(url)
+        job_dir = Path(tempfile.mkdtemp(prefix="clipforge-audio-"))
+        output_template = str(job_dir / "%(title).180B [%(id)s].%(ext)s")
+
+        def hook(status: dict[str, Any]) -> None:
+            if progress:
+                progress(status)
+
+        options: dict[str, Any] = {
+            "format": "bestaudio/best",
+            "outtmpl": output_template,
+            "noplaylist": True,
+            "progress_hooks": [hook],
+            "restrictfilenames": False,
+            "windowsfilenames": True,
+            "continuedl": True,
+            "retries": 5,
+            "fragment_retries": 5,
+            "concurrent_fragment_downloads": 4,
+            "quiet": True,
+            "no_warnings": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "wav",
+                    "preferredquality": "0",
+                }
+            ],
+            "postprocessor_args": {"extractaudio": ["-ar", "44100", "-ac", "2"]},
+            **self._auth_options(),
+        }
+        ffmpeg_location = self._ffmpeg_location()
+        if ffmpeg_location:
+            options["ffmpeg_location"] = ffmpeg_location
+
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(validated_url, download=True)
+                prepared = Path(ydl.prepare_filename(info)).with_suffix(".wav")
+                if prepared.exists():
+                    return prepared
+                files = [
+                    path
+                    for path in job_dir.iterdir()
+                    if path.is_file() and path.suffix.lower() == ".wav"
+                ]
+                if not files:
+                    raise DownloaderError(
+                        "The audio track could not be prepared for separation."
+                    )
+                return max(files, key=lambda path: path.stat().st_mtime)
+        except Exception as exc:
+            cleanup_dir(job_dir)
             raise self._friendly_error(exc) from exc
 
     def _strip_audio(self, source: Path) -> Path:

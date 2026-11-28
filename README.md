@@ -13,6 +13,8 @@ available.
 - Link inspection with title, creator, duration, thumbnail, and maximum quality
 - User-authorized browser-cookie or `cookies.txt` access for login-gated media
 - Isolated temporary downloads and visible progress
+- Six-stem audio separation (vocals, drums, bass, guitar, piano, other) with
+  inline preview and a separate download for every stem
 - Clear handling for unsupported and DRM-protected media
 
 ## Install
@@ -35,6 +37,27 @@ Open the local URL printed by Streamlit.
 The Python dependencies include an FFmpeg binary. If that binary is unavailable
 on your platform, install [FFmpeg](https://ffmpeg.org/download.html) manually
 and add it to `PATH`.
+
+## Stem separation
+
+Choose **Split into 6 stems** to cut a track into six sources with Demucs
+`htdemucs_6s`: vocals, drums, bass, guitar, piano, and other. The audio comes
+either from a pasted URL or from a file uploaded in the page (MP3, WAV, FLAC,
+M4A, OGG, OPUS, AAC or WMA); an upload is written to a temp folder, split, and
+then deleted. Every stem plays inline in the page, downloads as its own
+320 kbps MP3, and **Download all 6 stems (.zip)** saves them together.
+
+- The first run installs PyTorch (~250 MB) and downloads the model weights
+  (~50 MB); later runs reuse them. `requirements.txt` pins `torch==2.5.1+cpu`
+  and `lameenc==1.7.0`, because Windows Smart App Control blocks the newest
+  unsigned builds of those DLLs with "An Application Control policy has blocked
+  this file". If pip resolves newer versions, separation fails to start.
+- Separation runs locally on the CPU and takes roughly 2–4× the track length,
+  so a 4-minute song needs about 10–15 minutes.
+- `piano` bleeds noticeably into the other stems and is the weakest of the six
+  sources — a limitation of `htdemucs_6s` documented by Demucs itself.
+- Separation needs FFmpeg; the bundled `imageio-ffmpeg` binary is used when
+  `ffmpeg` is not on `PATH`.
 
 ## Access-controlled reels
 

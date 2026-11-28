@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import sys
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -12,12 +13,22 @@ if __package__ in {None, ""}:
 from core import (  # noqa: E402
     OUTPUT_AUDIO_ONLY,
     OUTPUT_COMBINED,
+    OUTPUT_STEMS,
     OUTPUT_VIDEO_ONLY,
+    STEM_LABELS,
+    STEM_ORDER,
     SUPPORTED_QUALITIES,
+    UPLOAD_AUDIO_SUFFIXES,
     DownloaderError,
     MediaDownloader,
+    StemSet,
+    cleanup_dir,
     human_bytes,
     human_duration,
+    safe_filename,
+    save_uploaded_audio,
+    separate_stems,
+    stems_zip_bytes,
 )
 
 
@@ -99,6 +110,39 @@ def progress_callback(status: dict) -> None:
         )
 
 
+def render_stem_grid(stem_set: StemSet, title: str) -> None:
+    prefix = safe_filename(title, fallback="clipforge")
+    st.write("")
+    st.markdown("#### Stems")
+    for start in range(0, len(STEM_ORDER), 3):
+        columns = st.columns(3)
+        for column, stem in zip(columns, STEM_ORDER[start : start + 3]):
+            path = stem_set.stems.get(stem)
+            if path is None:
+                continue
+            with column:
+                st.markdown(f"**{STEM_LABELS[stem]}**")
+                st.audio(str(path), format="audio/mpeg")
+                st.download_button(
+                    f"Download {STEM_LABELS[stem]}",
+                    data=path.read_bytes(),
+                    file_name=f"{prefix} - {stem}.mp3",
+                    mime="audio/mpeg",
+                    key=f"stem-download-{stem}",
+                    use_container_width=True,
+                )
+    st.write("")
+    st.download_button(
+        "Download all 6 stems (.zip)",
+        data=stems_zip_bytes(stem_set.stems, prefix=f"{prefix} - "),
+        file_name=f"{prefix} - 6 stems.zip",
+        mime="application/zip",
+        type="primary",
+        use_container_width=True,
+        key="stem-download-zip",
+    )
+
+
 st.markdown('<div class="eyebrow">Fast · private · no watermark added</div>', unsafe_allow_html=True)
 st.title("Save the moment.\nKeep every pixel.")
 st.markdown(
@@ -121,7 +165,7 @@ url = st.text_input(
 st.markdown("#### Output")
 output_type = st.segmented_control(
     "Format",
-    ["Video + Audio", "Video only", "Audio only"],
+    ["Video + Audio", "Video only", "Audio only", "Split into 6 stems"],
     default="Video + Audio",
     label_visibility="collapsed",
 )
@@ -129,17 +173,24 @@ output_modes = {
     "Video + Audio": OUTPUT_COMBINED,
     "Video only": OUTPUT_VIDEO_ONLY,
     "Audio only": OUTPUT_AUDIO_ONLY,
+    "Split into 6 stems": OUTPUT_STEMS,
 }
 output_mode = output_modes[output_type]
 quality = st.selectbox(
     "Video quality",
     list(SUPPORTED_QUALITIES),
-    disabled=output_mode == OUTPUT_AUDIO_ONLY,
+    disabled=output_mode in {OUTPUT_AUDIO_ONLY, OUTPUT_STEMS},
 )
 if output_mode == OUTPUT_COMBINED:
     st.caption("Video and audio are merged automatically into one MP4 file.")
 elif output_mode == OUTPUT_VIDEO_ONLY:
     st.caption("Creates a silent MP4 containing the video track only.")
+elif output_mode == OUTPUT_STEMS:
+    st.caption(
+        "Separates vocals, drums, bass, guitar, piano and other. Runs locally, "
+        "roughly 2–4× the track length on CPU; the first run downloads the "
+        "model (~50 MB)."
+    )
 else:
     st.caption("Extracts the audio track as a 192 kbps MP3.")
 
@@ -153,6 +204,28 @@ download_clicked = download_col.button(
     use_container_width=True,
     disabled=not url,
 )
+
+uploaded_audio = None
+split_upload_clicked = False
+if output_mode == OUTPUT_STEMS:
+    st.write("")
+    st.markdown("#### Or split a file from this computer")
+    uploaded_audio = st.file_uploader(
+        "Audio file",
+        type=[suffix.lstrip(".") for suffix in UPLOAD_AUDIO_SUFFIXES],
+        label_visibility="collapsed",
+        help=(
+            "MP3, WAV, FLAC, M4A, OGG, OPUS, AAC or WMA. The file stays on this "
+            "computer and is deleted once the stems are ready."
+        ),
+    )
+    split_upload_clicked = st.button(
+        "Split uploaded file",
+        type="primary",
+        use_container_width=True,
+        disabled=uploaded_audio is None,
+        key="split-upload",
+    )
 
 try:
     if inspect_clicked or download_clicked:
@@ -185,9 +258,55 @@ try:
                 unsafe_allow_html=True,
             )
 
-    if download_clicked:
-        if st.session_state.media_info.is_live:
+    if download_clicked or split_upload_clicked:
+        if download_clicked and info is not None and info.is_live:
             st.warning("Live streams are not downloaded until they have ended.")
+        elif output_mode == OUTPUT_STEMS:
+            if split_upload_clicked and uploaded_audio is not None:
+                source_key = f"upload:{uploaded_audio.name}:{uploaded_audio.size}"
+                stem_title = Path(uploaded_audio.name).stem or "Upload"
+                audio_path = save_uploaded_audio(
+                    uploaded_audio.getvalue(), uploaded_audio.name
+                )
+            else:
+                source_key = url
+                stem_title = info.title if info else None
+                if info and info.duration and info.duration > 900:
+                    st.warning(
+                        "This track is longer than 15 minutes — separating six "
+                        "stems on CPU can take a long time."
+                    )
+                st.session_state.progress_bar = st.progress(
+                    0, text="Fetching audio…"
+                )
+                downloader = MediaDownloader()
+                audio_path = downloader.download_audio_for_separation(
+                    url, progress=progress_callback
+                )
+            previous = st.session_state.get("stem_set")
+            if previous is not None:
+                cleanup_dir(previous.directory)
+                st.session_state.pop("stem_set", None)
+            status = st.status("Separating stems…", expanded=False)
+            started = time.monotonic()
+
+            def report_progress(_line: str) -> None:
+                status.update(
+                    label=f"Separating stems… {time.monotonic() - started:.0f}s"
+                )
+
+            try:
+                separated = separate_stems(audio_path, progress=report_progress)
+            finally:
+                cleanup_dir(audio_path.parent)
+            st.session_state.stem_set = separated
+            st.session_state.stem_source = source_key
+            st.session_state.stem_title = stem_title
+            status.update(
+                label=f"Stems ready in {time.monotonic() - started:.0f}s",
+                state="complete",
+            )
+            st.success("Six stems ready — preview or download each one below.")
         else:
             st.session_state.progress_bar = st.progress(0, text="Starting download…")
             downloader = MediaDownloader()
@@ -211,6 +330,23 @@ try:
                     type="primary",
                     use_container_width=True,
                 )
+
+    stem_set = st.session_state.get("stem_set")
+    upload_key = (
+        f"upload:{uploaded_audio.name}:{uploaded_audio.size}"
+        if uploaded_audio is not None
+        else None
+    )
+    active_sources = {key for key in (url, upload_key) if key}
+    if (
+        stem_set is not None
+        and output_mode == OUTPUT_STEMS
+        and st.session_state.get("stem_source") in active_sources
+    ):
+        render_stem_grid(
+            stem_set,
+            st.session_state.get("stem_title") or stem_set.track_name,
+        )
 except DownloaderError as exc:
     st.error(str(exc))
 except Exception as exc:
