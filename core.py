@@ -40,6 +40,9 @@ OUTPUT_MODES = {OUTPUT_COMBINED, OUTPUT_VIDEO_ONLY, OUTPUT_AUDIO_ONLY}
 # UI-only mode: download the audio track, then split it into six stems.
 OUTPUT_STEMS = "stems"
 
+# UI-only mode: upload a video, then save its audio and silent video separately.
+OUTPUT_SPLIT_AV = "split_av"
+
 STEM_MODEL = "htdemucs_6s"
 STEM_ORDER = ("vocals", "drums", "bass", "guitar", "piano", "other")
 UPLOAD_AUDIO_SUFFIXES = (
@@ -51,6 +54,19 @@ UPLOAD_AUDIO_SUFFIXES = (
     ".opus",
     ".aac",
     ".wma",
+)
+UPLOAD_VIDEO_SUFFIXES = (
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".webm",
+    ".avi",
+    ".m4v",
+    ".mpg",
+    ".mpeg",
+    ".ts",
+    ".flv",
+    ".wmv",
 )
 STEM_LABELS = {
     "vocals": "Vocals",
@@ -82,6 +98,14 @@ class MediaInfo:
 class StemSet:
     track_name: str
     stems: dict[str, Path]
+    directory: Path
+
+
+@dataclass(frozen=True)
+class SplitMedia:
+    title: str
+    audio: Path
+    video: Path
     directory: Path
 
 
@@ -175,20 +199,188 @@ def cleanup_dir(path: Path | None) -> None:
     shutil.rmtree(Path(path), ignore_errors=True)
 
 
-def save_uploaded_audio(data: bytes, filename: str) -> Path:
-    """Write an uploaded audio file to a temporary job directory."""
+def _save_upload(
+    data: bytes,
+    filename: str,
+    suffixes: tuple[str, ...],
+    suffix_message: str,
+) -> Path:
     suffix = Path(filename or "").suffix.lower()
-    if suffix not in UPLOAD_AUDIO_SUFFIXES:
-        raise DownloaderError(
-            "Upload an audio file: MP3, WAV, FLAC, M4A, OGG, OPUS, AAC or WMA."
-        )
+    if suffix not in suffixes:
+        raise DownloaderError(suffix_message)
     if not data:
-        raise DownloaderError("The uploaded audio file is empty.")
+        raise DownloaderError("The uploaded file is empty.")
     job_dir = Path(tempfile.mkdtemp(prefix="clipforge-upload-"))
     name = safe_filename(Path(filename).stem, fallback="upload")
     path = job_dir / f"{name}{suffix}"
     path.write_bytes(data)
     return path
+
+
+def save_uploaded_audio(data: bytes, filename: str) -> Path:
+    """Write an uploaded audio file to a temporary job directory."""
+    return _save_upload(
+        data,
+        filename,
+        UPLOAD_AUDIO_SUFFIXES,
+        "Upload an audio file: MP3, WAV, FLAC, M4A, OGG, OPUS, AAC or WMA.",
+    )
+
+
+def save_uploaded_media(data: bytes, filename: str) -> Path:
+    """Write an uploaded video file to a temporary job directory."""
+    return _save_upload(
+        data,
+        filename,
+        UPLOAD_VIDEO_SUFFIXES,
+        "Upload a video file: MP4, MKV, MOV, WEBM, AVI, M4V, MPG, TS, FLV or WMV.",
+    )
+
+
+def ffmpeg_binary() -> str:
+    """Return a usable FFmpeg executable, preferring the system install."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+
+        return str(imageio_ffmpeg.get_ffmpeg_exe())
+    except (ImportError, RuntimeError) as exc:
+        raise DownloaderError(
+            "FFmpeg is required to separate audio and video. Install FFmpeg "
+            "and make sure it is available on PATH."
+        ) from exc
+
+
+def _run_ffmpeg(arguments: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            [ffmpeg_binary(), "-hide_banner", "-y", *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise DownloaderError(f"FFmpeg could not be started: {exc}") from exc
+
+
+# Video codecs that FFmpeg can put in MP4 without re-encoding and that browsers
+# play from an <video> tag. Anything else (VP8/VP9 in WebM, Theora, …) is
+# transcoded to H.264 instead, because a VP9-in-MP4 file is not portable.
+MP4_COPY_VIDEO_CODECS = frozenset(
+    {"h264", "hevc", "mpeg4", "mpeg2video", "mjpeg", "av1"}
+)
+
+
+def _probe_media(source: Path) -> tuple[bool, bool, str | None]:
+    """Return ``(has_video, has_audio, video_codec)`` for ``source``."""
+    details = _run_ffmpeg(["-i", str(source)]).stderr or ""
+    match = re.search(r"Stream #.*?Video: ([A-Za-z0-9_]+)", details)
+    video_codec = match.group(1).lower() if match else None
+    return "Video:" in details, "Audio:" in details, video_codec
+
+
+def split_audio_video(source: Path) -> SplitMedia:
+    """Save the audio track and the silent video track of ``source`` separately."""
+    source = Path(source)
+    if not source.is_file():
+        raise DownloaderError("The uploaded video file could not be found.")
+
+    has_video, has_audio, video_codec = _probe_media(source)
+    if not has_video and not has_audio:
+        raise DownloaderError(
+            "FFmpeg could not read an audio or video track from that file. "
+            f"Details: {details[-250:]}"
+        )
+    if not has_video:
+        raise DownloaderError(
+            "That file has no video track. Upload a video file to separate its "
+            "audio and video."
+        )
+    if not has_audio:
+        raise DownloaderError("That file has no audio track to separate.")
+
+    name = safe_filename(source.stem, fallback="upload")
+    audio_path = source.with_name(f"{name} - audio.mp3")
+    video_path = source.with_name(f"{name} - video only.mp4")
+
+    audio_result = _run_ffmpeg(
+        [
+            "-i",
+            str(source),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            str(audio_path),
+        ]
+    )
+    if audio_result.returncode != 0 or not audio_path.exists():
+        audio_path.unlink(missing_ok=True)
+        raise DownloaderError(
+            "FFmpeg could not extract the audio track. "
+            f"Details: {audio_result.stderr[-350:]}"
+        )
+
+    video_result = None
+    if video_codec in MP4_COPY_VIDEO_CODECS:
+        video_result = _run_ffmpeg(
+            [
+                "-i",
+                str(source),
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-an",
+                "-movflags",
+                "+faststart",
+                str(video_path),
+            ]
+        )
+    if video_result is None or video_result.returncode != 0 or not video_path.exists():
+        # Non-MP4 codecs (VP8/VP9 in WebM, Theora, …) are transcoded to H.264.
+        # `-pix_fmt yuv420p` keeps 4:4:4/GBRP sources playable in browsers.
+        video_path.unlink(missing_ok=True)
+        video_result = _run_ffmpeg(
+            [
+                "-i",
+                str(source),
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                "-movflags",
+                "+faststart",
+                str(video_path),
+            ]
+        )
+    if video_result.returncode != 0 or not video_path.exists():
+        audio_path.unlink(missing_ok=True)
+        raise DownloaderError(
+            "FFmpeg could not export the video track. "
+            f"Details: {video_result.stderr[-350:]}"
+        )
+
+    return SplitMedia(
+        title=source.stem,
+        audio=audio_path,
+        video=video_path,
+        directory=source.parent,
+    )
 
 
 def _ffmpeg_command_dir(job_dir: Path) -> Path | None:

@@ -1,4 +1,6 @@
 import io
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,11 +20,14 @@ from core import (
     _demucs_environment,
     cleanup_dir,
     discover_stems,
+    ffmpeg_binary,
     format_selector,
     human_bytes,
     human_duration,
     safe_filename,
     save_uploaded_audio,
+    save_uploaded_media,
+    split_audio_video,
     stems_zip_bytes,
     validate_url,
 )
@@ -118,6 +123,19 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(environment["PYTHONIOENCODING"], "utf-8")
         self.assertEqual(environment["PYTHONUTF8"], "1")
 
+    def test_save_uploaded_media_writes_video(self):
+        path = save_uploaded_media(b"video-bytes", "My Clip.MP4")
+        try:
+            self.assertEqual(path.read_bytes(), b"video-bytes")
+            self.assertEqual(path.name, "My Clip.mp4")
+            self.assertEqual(path.suffix, ".mp4")
+        finally:
+            cleanup_dir(path.parent)
+
+    def test_save_uploaded_media_rejects_audio_extension(self):
+        with self.assertRaises(DownloaderError):
+            save_uploaded_media(b"data", "song.mp3")
+
     def test_stems_zip_contains_six_tracks(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_stems(Path(tmp))
@@ -127,6 +145,188 @@ class CoreTests(unittest.TestCase):
                 sorted(archive.namelist()),
                 sorted(f"Track - {stem}.mp3" for stem in STEM_ORDER),
             )
+
+
+def make_video(path: Path) -> None:
+    subprocess.run(
+        [
+            ffmpeg_binary(),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def make_audio(path: Path) -> None:
+    subprocess.run(
+        [
+            ffmpeg_binary(),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "libmp3lame",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def make_webm(path: Path) -> None:
+    subprocess.run(
+        [
+            ffmpeg_binary(),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "200k",
+            "-c:a",
+            "libopus",
+            "-shortest",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def make_silent_video(path: Path) -> None:
+    subprocess.run(
+        [
+            ffmpeg_binary(),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-an",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def stream_description(path: Path) -> str:
+    result = subprocess.run(
+        [ffmpeg_binary(), "-hide_banner", "-i", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    return result.stderr
+
+
+class SplitAudioVideoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._fixtures = tempfile.TemporaryDirectory()
+        fixtures = Path(cls._fixtures.name)
+        cls.video = fixtures / "sample clip.mp4"
+        make_video(cls.video)
+        cls.audio = fixtures / "voice.mp3"
+        make_audio(cls.audio)
+        cls.webm = fixtures / "vp9 clip.webm"
+        make_webm(cls.webm)
+        cls.silent = fixtures / "silent clip.mp4"
+        make_silent_video(cls.silent)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._fixtures.cleanup()
+
+    def test_split_writes_audio_and_silent_video(self):
+        work = Path(tempfile.mkdtemp(prefix="clipforge-split-test-"))
+        try:
+            source = work / "sample clip.mp4"
+            shutil.copy2(self.video, source)
+            split = split_audio_video(source)
+            self.assertEqual(split.directory, work)
+            self.assertEqual(split.title, "sample clip")
+            self.assertEqual(split.audio.name, "sample clip - audio.mp3")
+            self.assertEqual(split.video.name, "sample clip - video only.mp4")
+            self.assertGreater(split.audio.stat().st_size, 0)
+            self.assertGreater(split.video.stat().st_size, 0)
+            self.assertEqual(split.video.read_bytes()[4:8], b"ftyp")
+        finally:
+            cleanup_dir(work)
+
+    def test_split_rejects_audio_only_file(self):
+        work = Path(tempfile.mkdtemp(prefix="clipforge-split-test-"))
+        try:
+            source = work / "voice.mp3"
+            shutil.copy2(self.audio, source)
+            with self.assertRaises(DownloaderError):
+                split_audio_video(source)
+        finally:
+            cleanup_dir(work)
+
+    def test_split_reencodes_vp9_webm_to_h264(self):
+        work = Path(tempfile.mkdtemp(prefix="clipforge-split-test-"))
+        try:
+            source = work / "vp9 clip.webm"
+            shutil.copy2(self.webm, source)
+            split = split_audio_video(source)
+            description = stream_description(split.video)
+            self.assertIn("Video: h264", description)
+            self.assertNotIn("Video: vp9", description)
+            self.assertNotIn("Audio:", description)
+            self.assertGreater(split.audio.stat().st_size, 0)
+            self.assertEqual(split.video.read_bytes()[4:8], b"ftyp")
+        finally:
+            cleanup_dir(work)
+
+    def test_split_rejects_silent_video(self):
+        work = Path(tempfile.mkdtemp(prefix="clipforge-split-test-"))
+        try:
+            source = work / "silent clip.mp4"
+            shutil.copy2(self.silent, source)
+            with self.assertRaises(DownloaderError) as raised:
+                split_audio_video(source)
+            self.assertIn("no audio track", str(raised.exception))
+            self.assertEqual([p.name for p in work.iterdir()], ["silent clip.mp4"])
+        finally:
+            cleanup_dir(work)
+
+    def test_split_rejects_missing_file(self):
+        with self.assertRaises(DownloaderError):
+            split_audio_video(Path("does-not-exist.mp4"))
 
 
 if __name__ == "__main__":

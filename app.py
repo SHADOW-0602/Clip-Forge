@@ -13,21 +13,26 @@ if __package__ in {None, ""}:
 from core import (  # noqa: E402
     OUTPUT_AUDIO_ONLY,
     OUTPUT_COMBINED,
+    OUTPUT_SPLIT_AV,
     OUTPUT_STEMS,
     OUTPUT_VIDEO_ONLY,
     STEM_LABELS,
     STEM_ORDER,
     SUPPORTED_QUALITIES,
     UPLOAD_AUDIO_SUFFIXES,
+    UPLOAD_VIDEO_SUFFIXES,
     DownloaderError,
     MediaDownloader,
+    SplitMedia,
     StemSet,
     cleanup_dir,
     human_bytes,
     human_duration,
     safe_filename,
     save_uploaded_audio,
+    save_uploaded_media,
     separate_stems,
+    split_audio_video,
     stems_zip_bytes,
 )
 
@@ -143,6 +148,36 @@ def render_stem_grid(stem_set: StemSet, title: str) -> None:
     )
 
 
+def render_split_media(split: SplitMedia) -> None:
+    prefix = safe_filename(split.title, fallback="clipforge")
+    st.write("")
+    audio_col, video_col = st.columns(2, gap="large")
+    with audio_col:
+        st.markdown("#### Audio track")
+        st.audio(str(split.audio), format="audio/mpeg")
+        st.download_button(
+            "Download audio (.mp3)",
+            data=split.audio.read_bytes(),
+            file_name=f"{prefix} - audio.mp3",
+            mime="audio/mpeg",
+            type="primary",
+            use_container_width=True,
+            key="split-audio-download",
+        )
+    with video_col:
+        st.markdown("#### Video track")
+        st.video(str(split.video))
+        st.download_button(
+            "Download video (.mp4, no audio)",
+            data=split.video.read_bytes(),
+            file_name=f"{prefix} - video only.mp4",
+            mime="video/mp4",
+            type="primary",
+            use_container_width=True,
+            key="split-video-download",
+        )
+
+
 st.markdown('<div class="eyebrow">Fast · private · no watermark added</div>', unsafe_allow_html=True)
 st.title("Save the moment.\nKeep every pixel.")
 st.markdown(
@@ -165,7 +200,13 @@ url = st.text_input(
 st.markdown("#### Output")
 output_type = st.segmented_control(
     "Format",
-    ["Video + Audio", "Video only", "Audio only", "Split into 6 stems"],
+    [
+        "Video + Audio",
+        "Video only",
+        "Audio only",
+        "Split into 6 stems",
+        "Separate audio & video",
+    ],
     default="Video + Audio",
     label_visibility="collapsed",
 )
@@ -174,12 +215,13 @@ output_modes = {
     "Video only": OUTPUT_VIDEO_ONLY,
     "Audio only": OUTPUT_AUDIO_ONLY,
     "Split into 6 stems": OUTPUT_STEMS,
+    "Separate audio & video": OUTPUT_SPLIT_AV,
 }
 output_mode = output_modes[output_type]
 quality = st.selectbox(
     "Video quality",
     list(SUPPORTED_QUALITIES),
-    disabled=output_mode in {OUTPUT_AUDIO_ONLY, OUTPUT_STEMS},
+    disabled=output_mode in {OUTPUT_AUDIO_ONLY, OUTPUT_STEMS, OUTPUT_SPLIT_AV},
 )
 if output_mode == OUTPUT_COMBINED:
     st.caption("Video and audio are merged automatically into one MP4 file.")
@@ -191,22 +233,32 @@ elif output_mode == OUTPUT_STEMS:
         "roughly 2–4× the track length on CPU; the first run downloads the "
         "model (~50 MB)."
     )
+elif output_mode == OUTPUT_SPLIT_AV:
+    st.caption(
+        "Upload a video and get its audio track as an MP3 plus the same video "
+        "as a silent MP4, each playable and downloadable on its own."
+    )
 else:
     st.caption("Extracts the audio track as a 192 kbps MP3.")
 
+split_av_mode = output_mode == OUTPUT_SPLIT_AV
 inspect_col, download_col = st.columns(2)
 inspect_clicked = inspect_col.button(
-    "Inspect link", use_container_width=True, disabled=not url
+    "Inspect link",
+    use_container_width=True,
+    disabled=not url or split_av_mode,
 )
 download_clicked = download_col.button(
     "Download now",
     type="primary",
     use_container_width=True,
-    disabled=not url,
+    disabled=not url or split_av_mode,
 )
 
 uploaded_audio = None
 split_upload_clicked = False
+uploaded_media = None
+split_av_clicked = False
 if output_mode == OUTPUT_STEMS:
     st.write("")
     st.markdown("#### Or split a file from this computer")
@@ -225,6 +277,25 @@ if output_mode == OUTPUT_STEMS:
         use_container_width=True,
         disabled=uploaded_audio is None,
         key="split-upload",
+    )
+elif output_mode == OUTPUT_SPLIT_AV:
+    st.write("")
+    st.markdown("#### Upload a video file")
+    uploaded_media = st.file_uploader(
+        "Video file",
+        type=[suffix.lstrip(".") for suffix in UPLOAD_VIDEO_SUFFIXES],
+        label_visibility="collapsed",
+        help=(
+            "MP4, MKV, MOV, WEBM, AVI, M4V, MPG, TS, FLV or WMV. The file stays "
+            "on this computer and is deleted once both tracks are ready."
+        ),
+    )
+    split_av_clicked = st.button(
+        "Separate audio and video",
+        type="primary",
+        use_container_width=True,
+        disabled=uploaded_media is None,
+        key="split-audio-video",
     )
 
 try:
@@ -257,6 +328,23 @@ try:
                 """,
                 unsafe_allow_html=True,
             )
+
+    if split_av_clicked and uploaded_media is not None:
+        previous_split = st.session_state.get("split_media")
+        if previous_split is not None:
+            cleanup_dir(previous_split.directory)
+            st.session_state.pop("split_media", None)
+        source_path = save_uploaded_media(
+            uploaded_media.getvalue(), uploaded_media.name
+        )
+        try:
+            with st.spinner("Separating the audio and video tracks…"):
+                split_media = split_audio_video(source_path)
+        except Exception:
+            cleanup_dir(source_path.parent)
+            raise
+        st.session_state.split_media = split_media
+        st.success("Both tracks are ready — preview or download each one below.")
 
     if download_clicked or split_upload_clicked:
         if download_clicked and info is not None and info.is_live:
@@ -347,6 +435,10 @@ try:
             stem_set,
             st.session_state.get("stem_title") or stem_set.track_name,
         )
+
+    split_media = st.session_state.get("split_media")
+    if split_media is not None and split_av_mode:
+        render_split_media(split_media)
 except DownloaderError as exc:
     st.error(str(exc))
 except Exception as exc:

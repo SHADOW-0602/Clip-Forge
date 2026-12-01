@@ -15,6 +15,7 @@ available.
 - Isolated temporary downloads and visible progress
 - Six-stem audio separation (vocals, drums, bass, guitar, piano, other) with
   inline preview and a separate download for every stem
+- Upload a video and save its audio track and its silent video track separately
 - Clear handling for unsupported and DRM-protected media
 
 ## Install
@@ -58,6 +59,16 @@ then deleted. Every stem plays inline in the page, downloads as its own
   sources — a limitation of `htdemucs_6s` documented by Demucs itself.
 - Separation needs FFmpeg; the bundled `imageio-ffmpeg` binary is used when
   `ffmpeg` is not on `PATH`.
+
+## Separate audio and video from an upload
+
+Choose **Separate audio & video** and upload a video file (MP4, MKV, MOV, WEBM,
+AVI, M4V, MPG, TS, FLV or WMV). The page then shows the video's audio track as a
+192 kbps MP3 and the same video as a silent MP4, each playable inline and
+individually downloadable. The video track is copied without re-encoding when
+its codec fits MP4, and re-encoded to H.264 otherwise. The upload is written to
+a temp folder and deleted when the next file is separated. FFmpeg is required
+(the bundled `imageio-ffmpeg` binary is used when `ffmpeg` is not on `PATH`).
 
 ## Access-controlled reels
 
