@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import html
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from core import (  # noqa: E402
     OUTPUT_SPLIT_AV,
     OUTPUT_STEMS,
     OUTPUT_VIDEO_ONLY,
+    SUPPORTED_BROWSERS,
     STEM_LABELS,
     STEM_ORDER,
     SUPPORTED_QUALITIES,
@@ -95,6 +98,15 @@ st.markdown(
 
 
 
+
+
+def save_cookie_upload(uploaded_file) -> Path | None:
+    if uploaded_file is None:
+        return None
+    cookie_dir = Path(tempfile.mkdtemp(prefix="clipforge-cookies-"))
+    cookie_path = cookie_dir / "cookies.txt"
+    cookie_path.write_bytes(uploaded_file.getvalue())
+    return cookie_path
 
 
 def progress_callback(status: dict) -> None:
@@ -193,9 +205,26 @@ st.markdown(
 st.write("")
 url = st.text_input(
     "Media URL",
-    placeholder="Paste a YouTube video, Short, or reel URL…",
+    placeholder="Paste a YouTube, Instagram, or reel URL…",
     label_visibility="collapsed",
 )
+
+access_mode = st.selectbox(
+    "Access",
+    ["Public media", "Use browser session", "Upload cookies.txt"],
+    help="Use your own authenticated session for media your account can view (needed for most Instagram posts).",
+)
+browser = None
+uploaded_cookies = None
+if access_mode == "Use browser session":
+    browser_label = st.selectbox("Browser for cookies", list(SUPPORTED_BROWSERS), index=0)
+    browser = SUPPORTED_BROWSERS[browser_label]
+elif access_mode == "Upload cookies.txt":
+    uploaded_cookies = st.file_uploader(
+        "Netscape-format cookies.txt",
+        type=["txt"],
+        help="The file is used only for this request and is not committed.",
+    )
 
 st.markdown("#### Output")
 output_type = st.segmented_control(
@@ -298,9 +327,10 @@ elif output_mode == OUTPUT_SPLIT_AV:
         key="split-audio-video",
     )
 
+cookie_path = save_cookie_upload(uploaded_cookies)
 try:
     if inspect_clicked or download_clicked:
-        downloader = MediaDownloader()
+        downloader = MediaDownloader(cookies_file=cookie_path, browser=browser)
         with st.spinner("Reading media details…"):
             info = downloader.inspect(url)
         st.session_state.media_info = info
@@ -367,7 +397,7 @@ try:
                 st.session_state.progress_bar = st.progress(
                     0, text="Fetching audio…"
                 )
-                downloader = MediaDownloader()
+                downloader = MediaDownloader(cookies_file=cookie_path, browser=browser)
                 audio_path = downloader.download_audio_for_separation(
                     url, progress=progress_callback
                 )
@@ -397,7 +427,7 @@ try:
             st.success("Six stems ready — preview or download each one below.")
         else:
             st.session_state.progress_bar = st.progress(0, text="Starting download…")
-            downloader = MediaDownloader()
+            downloader = MediaDownloader(cookies_file=cookie_path, browser=browser)
             output_path = downloader.download(
                 url,
                 quality=quality,
@@ -443,6 +473,9 @@ except DownloaderError as exc:
     st.error(str(exc))
 except Exception as exc:
     st.error(f"Something unexpected happened: {exc}")
+finally:
+    if cookie_path is not None:
+        shutil.rmtree(cookie_path.parent, ignore_errors=True)
 
 st.write("")
 st.caption(

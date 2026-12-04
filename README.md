@@ -1,13 +1,14 @@
 # ClipForge
 
-A local Streamlit app for downloading YouTube videos, Shorts, and supported
-reels in the best quality provided by the source. Video and audio streams are
+A local Streamlit app for downloading YouTube and Instagram videos, Shorts,
+and reels in the best quality provided by the source. Video and audio streams are
 merged with the included FFmpeg runtime, enabling resolutions up to 4K when
 available.
 
 ## Features
 
 - Best available, 2160p, 1440p, 1080p, 720p, and 480p presets
+- Instagram posts, reels, and stories via your own authenticated session
 - Combined video and audio in one MP4 file
 - Video-only MP4 and MP3 audio-only modes
 - Link inspection with title, creator, duration, thumbnail, and maximum quality
